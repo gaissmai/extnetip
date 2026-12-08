@@ -66,6 +66,12 @@ func unwrap(ip netip.Addr) (a addr) {
 //
 // Precondition: addr must represent a valid IP address. If addr is zero-valued,
 // wrap returns netip.IPv6Unspecified() ("::").
+//
+// NOTE: for IPv6 the compiler stores the two halves with two 8-byte writes and
+// netip.AddrFrom16 immediately reloads the array with one 16-byte read. This
+// defeats store-to-load forwarding and stalls the CPU for some cycles; on
+// recent CPUs this dominates the cost of wrap for IPv6. Avoid wrap in hot
+// paths if netip can compute the value itself, see Range.
 func wrap(a addr, buf *[16]byte) (ip netip.Addr) {
 	binary.BigEndian.PutUint64(buf[8:], a.ip.lo)
 	if a.af == v4 {

@@ -61,8 +61,12 @@ func Range(p netip.Prefix) (first, last netip.Addr) {
 	buf := [16]byte{}
 
 	first128 := pa.ip.and(mask)
-	a1 := fromUint128(first128, af)
-	first = wrap(a1, &buf)
+	if impl == "safe" && af == v6 {
+		// avoid the costly AddrFrom16 roundtrip in safe mode, see wrap
+		first = p.Masked().Addr()
+	} else {
+		first = wrap(fromUint128(first128, af), &buf)
+	}
 
 	// Calculate last IP in range: first | ^mask
 	last128 := first128.or(mask.not())

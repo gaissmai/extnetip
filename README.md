@@ -55,16 +55,24 @@ benchstat -col /impl bench.txt
 goos: linux
 goarch: amd64
 pkg: github.com/gaissmai/extnetip
-cpu: AMD Ryzen 7 PRO 4750U with Radeon Graphics
-                │   safe.bm    │             unsafe.bm              │
-                │    sec/op    │   sec/op     vs base               │
-Range/v4          10.385n ± 1%   3.504n ± 2%  -66.26% (p=0.002 n=6)
-Range/v6          11.510n ± 1%   3.317n ± 0%  -71.18% (p=0.002 n=6)
-Prefix/v4         12.375n ± 0%   7.939n ± 1%  -35.85% (p=0.002 n=6)
-Prefix/v6          16.34n ± 1%   10.52n ± 0%  -35.63% (p=0.002 n=6)
-CommonPrefix/v4   14.085n ± 1%   8.964n ± 1%  -36.35% (p=0.002 n=6)
-CommonPrefix/v6   15.130n ± 4%   8.981n ± 0%  -40.64% (p=0.002 n=6)
-geomean            13.14n        6.538n       -50.25%
+cpu: AMD EPYC 9275F 24-Core Processor
+                       │     safe     │               unsafe                │
+                       │    sec/op    │    sec/op     vs base               │
+Range/ip=v4               2.374n ± 4%    1.389n ± 2%  -41.47% (p=0.002 n=6)
+Range/ip=v6               8.632n ± 1%    1.491n ± 1%  -82.73% (p=0.002 n=6)
+Prefix/ip=v4              5.042n ± 4%    4.386n ± 3%  -12.99% (p=0.002 n=6)
+Prefix/ip=v6              6.261n ± 2%    4.657n ± 1%  -25.61% (p=0.002 n=6)
+CommonPrefix/ip=v4        6.127n ± 1%    5.463n ± 1%  -10.83% (p=0.002 n=6)
+CommonPrefix/ip=v6        6.637n ± 2%    5.407n ± 0%  -18.52% (p=0.002 n=6)
+Unwrap/ip=v4             0.6431n ± 1%   0.2262n ± 2%  -64.83% (p=0.002 n=6)
+Unwrap/ip=v6             1.0365n ± 1%   0.2266n ± 1%  -78.14% (p=0.002 n=6)
+Wrap/ip=v4               0.4372n ± 1%   0.2609n ± 1%  -40.32% (p=0.002 n=6)
+Wrap/ip=v6               5.0595n ± 2%   0.2628n ± 3%  -94.81% (p=0.002 n=6)
+All/ip=v4/case=typical    73.19n ± 1%    75.19n ± 1%   +2.73% (p=0.002 n=6)
+All/ip=v4/case=worst      306.9n ± 2%    292.1n ± 1%   -4.81% (p=0.002 n=6)
+All/ip=v6/case=typical    512.6n ± 2%    279.6n ± 1%  -45.46% (p=0.002 n=6)
+All/ip=v6/case=worst      2.063µ ± 1%    1.045µ ± 1%  -49.35% (p=0.002 n=6)
+geomean                   11.72n         5.577n       -52.41%
 ```
 
 ## Future Work

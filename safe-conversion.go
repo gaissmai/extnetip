@@ -16,6 +16,9 @@ import (
 	"net/netip"
 )
 
+// impl names the conversion implementation, e.g. for benchmark names.
+const impl = "safe"
+
 // addr holds the IP address as uint128 data and an address family flag.
 //
 // This struct is used for arithmetic or comparison operations

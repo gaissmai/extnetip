@@ -108,3 +108,12 @@ func unwrap(ip netip.Addr) addr {
 func wrap(a addr, _ *[16]byte) netip.Addr {
 	return *(*netip.Addr)(unsafe.Pointer(&a))
 }
+
+// unwrap4 and unwrap6 are the family specific variants of unwrap,
+// see the safe implementation.
+func unwrap4(ip netip.Addr) addr { return unwrap(ip) }
+func unwrap6(ip netip.Addr) addr { return unwrap(ip) }
+
+// wrap4 and wrap6 are the family specific variants of wrap.
+func wrap4(u uint128) netip.Addr { return wrap(addr{u, z4}, nil) }
+func wrap6(u uint128) netip.Addr { return wrap(addr{u, z6noz}, nil) }

@@ -40,7 +40,16 @@ a custom internal `uint128` representation:
 
 ### Performance Benchmark
 
-Below is a benchmark comparing the safe (default) and unsafe conversion methods:
+Below is a benchmark comparing the safe (default) and unsafe conversion methods.
+All benchmark names carry the IP version and the implementation as
+configuration keys, e.g. `BenchmarkRange/ip=v4/impl=safe`, so both runs
+can be collected in one file and compared column by column:
+
+```sh
+go test -run=^$ -bench=. -count=6               >  bench.txt
+go test -run=^$ -bench=. -count=6 -tags=unsafe  >> bench.txt
+benchstat -col /impl bench.txt
+```
 
 ```
 goos: linux

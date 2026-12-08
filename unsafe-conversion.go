@@ -17,6 +17,9 @@ import (
 	"unsafe"
 )
 
+// impl names the conversion implementation, e.g. for benchmark names.
+const impl = "unsafe"
+
 // addr is a low-level struct used to interpret netip.Addr internals via unsafe.Pointer.
 //
 // It contains:

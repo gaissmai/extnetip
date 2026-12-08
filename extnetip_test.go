@@ -684,10 +684,24 @@ func TestUint128Arith(t *testing.T) {
 // ########### BenchMarks ###########
 //
 
+// benchRun runs f as sub-benchmark name with the implementation as
+// the last level, e.g.
+//
+//	BenchmarkRange/ip=v4/impl=safe
+//
+// The key=value parts are configuration keys for benchstat, e.g.
+//
+//	benchstat -col /impl bench.txt
+func benchRun(b *testing.B, name string, f func(b *testing.B)) {
+	b.Run(name, func(b *testing.B) {
+		b.Run("impl="+impl, f)
+	})
+}
+
 func BenchmarkRange(b *testing.B) {
 	const batch = 100
 
-	b.Run("v4", func(b *testing.B) {
+	benchRun(b, "ip=v4", func(b *testing.B) {
 		for b.Loop() {
 			for i := range batch {
 				Range(ipv4Pfxs[i&mask])
@@ -696,7 +710,7 @@ func BenchmarkRange(b *testing.B) {
 		b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*batch), "ns/op")
 	})
 
-	b.Run("v6", func(b *testing.B) {
+	benchRun(b, "ip=v6", func(b *testing.B) {
 		for b.Loop() {
 			for i := range batch {
 				Range(ipv6Pfxs[i&mask])
@@ -707,7 +721,7 @@ func BenchmarkRange(b *testing.B) {
 }
 
 func BenchmarkPrefix(b *testing.B) {
-	b.Run("v4", func(b *testing.B) {
+	benchRun(b, "ip=v4", func(b *testing.B) {
 		firsts := make([]netip.Addr, 0, len(ipv4Pfxs))
 		lasts := make([]netip.Addr, 0, len(ipv4Pfxs))
 
@@ -722,7 +736,7 @@ func BenchmarkPrefix(b *testing.B) {
 		}
 	})
 
-	b.Run("v6", func(b *testing.B) {
+	benchRun(b, "ip=v6", func(b *testing.B) {
 		firsts := make([]netip.Addr, 0, len(ipv6Pfxs))
 		lasts := make([]netip.Addr, 0, len(ipv6Pfxs))
 
@@ -739,13 +753,13 @@ func BenchmarkPrefix(b *testing.B) {
 }
 
 func BenchmarkCommonPrefix(b *testing.B) {
-	b.Run("v4", func(b *testing.B) {
+	benchRun(b, "ip=v4", func(b *testing.B) {
 		for i := 1; b.Loop(); i++ {
 			CommonPrefix(ipv4Pfxs[i&mask], ipv4Pfxs[(i-1)&mask])
 		}
 	})
 
-	b.Run("v6", func(b *testing.B) {
+	benchRun(b, "ip=v6", func(b *testing.B) {
 		for i := 1; b.Loop(); i++ {
 			CommonPrefix(ipv6Pfxs[i&mask], ipv6Pfxs[(i-1)&mask])
 		}
@@ -755,7 +769,7 @@ func BenchmarkCommonPrefix(b *testing.B) {
 func BenchmarkUnwrap(b *testing.B) {
 	const batch = 100
 
-	b.Run("v4", func(b *testing.B) {
+	benchRun(b, "ip=v4", func(b *testing.B) {
 		for b.Loop() {
 			for i := range batch {
 				unwrap(ipv4[i&mask])
@@ -764,7 +778,7 @@ func BenchmarkUnwrap(b *testing.B) {
 		b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*batch), "ns/op")
 	})
 
-	b.Run("v6", func(b *testing.B) {
+	benchRun(b, "ip=v6", func(b *testing.B) {
 		for b.Loop() {
 			for i := range batch {
 				unwrap(ipv6[i&mask])
@@ -778,7 +792,7 @@ func BenchmarkUnwrap(b *testing.B) {
 func BenchmarkWrap(b *testing.B) {
 	const batch = 100
 
-	b.Run("v4", func(b *testing.B) {
+	benchRun(b, "ip=v4", func(b *testing.B) {
 		addrs := make([]addr, 0, len(ipv4))
 		for _, ip := range ipv4 {
 			addrs = append(addrs, unwrap(ip))
@@ -793,7 +807,7 @@ func BenchmarkWrap(b *testing.B) {
 		b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*batch), "ns/op")
 	})
 
-	b.Run("v6", func(b *testing.B) {
+	benchRun(b, "ip=v6", func(b *testing.B) {
 		addrs := make([]addr, 0, len(ipv6))
 		for _, ip := range ipv6 {
 			addrs = append(addrs, unwrap(ip))
@@ -811,17 +825,29 @@ func BenchmarkWrap(b *testing.B) {
 }
 
 func BenchmarkAll(b *testing.B) {
-	for _, tt := range []struct{ name, first, last string }{
-		{"v4/typical", "10.1.0.0", "10.1.13.233"},
-		{"v4/worst", "0.0.0.1", "255.255.255.254"},
-		{"v6/typical", "2001:db8::1", "2001:db8::ffff:fff0"},
-		{"v6/worst", "::1", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe"},
+	type testCase struct{ name, first, last string }
+	for _, ip := range []struct {
+		name  string
+		cases []testCase
+	}{
+		{"ip=v4", []testCase{
+			{"case=typical", "10.1.0.0", "10.1.13.233"},
+			{"case=worst", "0.0.0.1", "255.255.255.254"},
+		}},
+		{"ip=v6", []testCase{
+			{"case=typical", "2001:db8::1", "2001:db8::ffff:fff0"},
+			{"case=worst", "::1", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe"},
+		}},
 	} {
-		first, last := mpa(tt.first), mpa(tt.last)
-		b.Run(tt.name, func(b *testing.B) {
-			for b.Loop() {
-				for range All(first, last) {
-				}
+		b.Run(ip.name, func(b *testing.B) {
+			for _, tc := range ip.cases {
+				first, last := mpa(tc.first), mpa(tc.last)
+				benchRun(b, tc.name, func(b *testing.B) {
+					for b.Loop() {
+						for range All(first, last) {
+						}
+					}
+				})
 			}
 		})
 	}

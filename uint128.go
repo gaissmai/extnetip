@@ -28,6 +28,34 @@ func (u uint128) not() uint128 {
 	return uint128{^u.hi, ^u.lo}
 }
 
+// addOne returns u+1, wrapping around on overflow.
+func (u uint128) addOne() uint128 {
+	lo, carry := bits.Add64(u.lo, 1, 0)
+	return uint128{u.hi + carry, lo}
+}
+
+// sub returns u-v, wrapping around on underflow.
+func (u uint128) sub(v uint128) uint128 {
+	lo, borrow := bits.Sub64(u.lo, v.lo, 0)
+	return uint128{u.hi - v.hi - borrow, lo}
+}
+
+// trailingZeros returns the number of trailing zero bits in u; 128 for u == 0.
+func (u uint128) trailingZeros() int {
+	if u.lo != 0 {
+		return bits.TrailingZeros64(u.lo)
+	}
+	return 64 + bits.TrailingZeros64(u.hi)
+}
+
+// bitLen returns the minimum number of bits required to represent u; 0 for u == 0.
+func (u uint128) bitLen() int {
+	if u.hi != 0 {
+		return 64 + bits.Len64(u.hi)
+	}
+	return bits.Len64(u.lo)
+}
+
 // commonPrefixLen returns the number of leading bits that two uint128
 // values have in common.
 func (u uint128) commonPrefixLen(v uint128) int {

@@ -121,8 +121,8 @@ func Prefix(first, last netip.Addr) (prefix netip.Prefix, ok bool) {
 // If either IP is invalid, the order is wrong, or IP versions differ,
 // the iterator yields no results.
 //
-// This uses a recursive subdivision approach to partition
-// the range into a minimal set of CIDRs.
+// The range is partitioned into the minimal set of CIDRs, yielded in
+// ascending order.
 func All(first, last netip.Addr) iter.Seq[netip.Prefix] {
 	// invalid IP
 	if !first.IsValid() || !last.IsValid() {
@@ -141,44 +141,70 @@ func All(first, last netip.Addr) iter.Seq[netip.Prefix] {
 		return zeroIter
 	}
 
-	af := v4
+	af, hostBits := v4, 32
 	if !first.Is4() {
-		af = v6
+		af, hostBits = v6, 128
 	}
 
 	// happy path
 	return func(yield func(netip.Prefix) bool) {
-		// Start recursive subdivision and yield prefixes
-		allRec(af, a, b, yield)
+		allIter(af, hostBits, a.ip, b.ip, yield)
 	}
 }
 
-// allRec recursively yields prefixes for the IP range [a, b].
+// allIter yields the minimal set of prefixes covering [first, last] in ascending order.
 //
-// If the range [a, b] exactly matches a prefix, yields that prefix.
+// Greedy algorithm: at each step take the largest block that is aligned at first
+// and does not extend beyond last. Its number of host bits k is limited by
 //
-// Otherwise recursively splits the range into halves and processes both.
+//   - the alignment of first: trailingZeros(first)
+//   - the remaining range size n = last-first+1: bitLen(n)-1, i.e. 2^k <= n
+//   - the address family: at most 32 host bits for IPv4
 //
-// All bit arithmetic and masking is done in uint128 space.
-func allRec(af addrFamily, a, b addr, yield func(netip.Prefix) bool) bool {
-	// Check if [a, b] is exactly a prefix range
-	lcp, ok := a.ip.prefixOK(b.ip)
-	if ok {
-		// Found exact CIDR match - yield it and stop recursion
-		if af == v4 {
-			lcp -= 96 // Adjust for IPv4-in-IPv6 embedding
+// A block of 2^k addresses must start at an address divisible by 2^k
+// (alignment) and must fit into the remaining range (size). The yielded
+// prefix has k host bits, then first advances to the address after the block.
+//
+// Example: [10.0.0.6, 10.0.0.17], only the last octet is shown:
+//
+//	step  first (binary)  align  n   size  k  prefix        block
+//	1      6 = 0000 0110  1      12  3     1  10.0.0.6/31   .6  - .7
+//	2      8 = 0000 1000  3      10  3     3  10.0.0.8/29   .8  - .15
+//	3     16 = 0001 0000  4       2  1     1  10.0.0.16/31  .16 - .17 == last, done
+//
+// In step 1 the alignment limits the block (12 addresses left, but .6 is only
+// divisible by 2), in step 3 the remaining size limits it (.16 is divisible by
+// 16, but only 2 addresses are left). Typically the blocks grow at the start
+// of a range, as the alignment improves, and shrink towards its end.
+//
+// Special cases:
+//   - IPv4 in the safe build is stored without the ::ffff: bits, so
+//     trailingZeros(0.0.0.0) is 128; the hostBits cap keeps k at 32.
+//   - n == 0 only for [::, ffff:...:ffff], last-first+1 overflows 128 bits;
+//     then first == 0, the alignment alone yields k == 128, result ::/0.
+//
+// All bit arithmetic is done in uint128 space.
+func allIter(af addrFamily, hostBits int, first, last uint128, yield func(netip.Prefix) bool) {
+	for {
+		k := min(first.trailingZeros(), hostBits)
+
+		// n == 0 only if the range wraps the full 128-bit space (::/0),
+		// then k is already limited by the alignment of first == 0.
+		if n := last.sub(first).addOne(); n != (uint128{}) {
+			k = min(k, n.bitLen()-1)
 		}
-		return yield(netip.PrefixFrom(wrap(a, &[16]byte{}), lcp))
+
+		if !yield(netip.PrefixFrom(wrap(fromUint128(first, af), &[16]byte{}), hostBits-k)) {
+			return
+		}
+
+		// end of the yielded block: first with all k host bits set
+		end := first.or(mask6[128-k].not())
+		if end == last {
+			return
+		}
+		first = end.addOne()
 	}
-
-	// Range doesn't match a single CIDR - split it in half
-	// lcp < 128 since prefixOK returned ok=false (a != b), ensuring lcp+1 <= 128 for mask6 indexing
-	mask := mask6[lcp+1]                              // Mask for one bit longer prefix
-	leftUpper := fromUint128(a.ip.or(mask.not()), af) // Left half upper bound
-	rightLower := fromUint128(b.ip.and(mask), af)     // Right half lower bound
-
-	// Recursively process both halves
-	return allRec(af, a, leftUpper, yield) && allRec(af, rightLower, b, yield)
 }
 
 // CommonPrefix returns the smallest common supernet (longest common prefix)

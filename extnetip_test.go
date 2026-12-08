@@ -13,20 +13,26 @@ import (
 	"testing"
 )
 
+// batch is the size of the random test data and the number of operations
+// per b.Loop iteration in the micro benchmarks, the latter amortizes the
+// overhead of the benchmark loop. batch must be a power of two.
 const (
-	n    = 2 << 8
-	mask = n - 1
+	batch = 512
+	mask  = batch - 1 // index mask: i&mask < batch
 )
+
+// compile-time assertion: batch is a power of two
+var _ = [1]struct{}{}[batch&(batch-1)]
 
 var (
 	mpa = netip.MustParseAddr
 	mpp = netip.MustParsePrefix
 
-	ipv4 = slices.Collect(randIP(v4, n))
-	ipv6 = slices.Collect(randIP(v6, n))
+	ipv4 = slices.Collect(randIP(v4, batch))
+	ipv6 = slices.Collect(randIP(v6, batch))
 
-	ipv4Pfxs = slices.Collect(randPfx(v4, n))
-	ipv6Pfxs = slices.Collect(randPfx(v6, n))
+	ipv4Pfxs = slices.Collect(randPfx(v4, batch))
+	ipv6Pfxs = slices.Collect(randPfx(v6, batch))
 )
 
 //
@@ -619,7 +625,7 @@ func TestAll_Reference(t *testing.T) {
 	check(mpa("::ffff:0.0.0.1"), mpa("::ffff:255.255.255.254"))
 
 	// random ranges, close and far apart
-	for i := range n {
+	for i := range batch {
 		check(ipv4[i], ipv4[(i+1)&mask])
 		check(ipv6[i], ipv6[(i+1)&mask])
 		check(ipv4[i], ipv4[i].Next().Next().Next())
@@ -683,10 +689,6 @@ func TestUint128Arith(t *testing.T) {
 //
 // ########### BenchMarks ###########
 //
-
-// batch is the number of operations per b.Loop iteration in the
-// micro benchmarks, this amortizes the overhead of the benchmark loop.
-const batch = 100
 
 // reportPerOp reports ns/op per single operation instead of per batch.
 func reportPerOp(b *testing.B) {
@@ -765,7 +767,7 @@ func BenchmarkCommonPrefix(b *testing.B) {
 		benchRun(b, tt.name, func(b *testing.B) {
 			for b.Loop() {
 				for i := range batch {
-					CommonPrefix(tt.pfxs[i], tt.pfxs[i+1])
+					CommonPrefix(tt.pfxs[i], tt.pfxs[(i+1)&mask])
 				}
 			}
 			reportPerOp(b)
@@ -773,24 +775,39 @@ func BenchmarkCommonPrefix(b *testing.B) {
 	}
 }
 
-// unwrapBatch runs unwrap batch times. It is not inlined itself, but
-// unwrap is inlined into it, as in the library code. The result of the
-// last call is returned to keep all calls alive.
-//
+// The batch helpers below are not inlined themselves, but unwrap4/6 and
+// wrap4/6 are inlined into them, as in the library code. Calls inside a
+// b.Loop body are never inlined. The result of the last call is returned
+// to keep all calls alive.
+
 //go:noinline
-func unwrapBatch(ips []netip.Addr) (a addr) {
+func unwrap4Batch(ips []netip.Addr) (a addr) {
 	for _, ip := range ips[:batch] {
-		a = unwrap(ip)
+		a = unwrap4(ip)
 	}
 	return a
 }
 
-// wrapBatch runs wrap batch times, see unwrapBatch.
-//
 //go:noinline
-func wrapBatch(addrs []addr, buf *[16]byte) (ip netip.Addr) {
-	for _, a := range addrs[:batch] {
-		ip = wrap(a, buf)
+func unwrap6Batch(ips []netip.Addr) (a addr) {
+	for _, ip := range ips[:batch] {
+		a = unwrap6(ip)
+	}
+	return a
+}
+
+//go:noinline
+func wrap4Batch(us []uint128) (ip netip.Addr) {
+	for _, u := range us[:batch] {
+		ip = wrap4(u)
+	}
+	return ip
+}
+
+//go:noinline
+func wrap6Batch(us []uint128) (ip netip.Addr) {
+	for _, u := range us[:batch] {
+		ip = wrap6(u)
 	}
 	return ip
 }
@@ -801,43 +818,44 @@ var (
 )
 
 func BenchmarkUnwrap(b *testing.B) {
-	for _, tt := range []struct {
-		name string
-		ips  []netip.Addr
-	}{
-		{"ip=v4", ipv4},
-		{"ip=v6", ipv6},
-	} {
-		benchRun(b, tt.name, func(b *testing.B) {
-			for b.Loop() {
-				sinkAddr = unwrapBatch(tt.ips)
-			}
-			reportPerOp(b)
-		})
-	}
+	benchRun(b, "ip=v4", func(b *testing.B) {
+		for b.Loop() {
+			sinkAddr = unwrap4Batch(ipv4)
+		}
+		reportPerOp(b)
+	})
+
+	benchRun(b, "ip=v6", func(b *testing.B) {
+		for b.Loop() {
+			sinkAddr = unwrap6Batch(ipv6)
+		}
+		reportPerOp(b)
+	})
 }
 
 func BenchmarkWrap(b *testing.B) {
-	for _, tt := range []struct {
-		name string
-		ips  []netip.Addr
-	}{
-		{"ip=v4", ipv4},
-		{"ip=v6", ipv6},
-	} {
-		addrs := make([]addr, 0, batch)
-		for _, ip := range tt.ips[:batch] {
-			addrs = append(addrs, unwrap(ip))
-		}
-
-		benchRun(b, tt.name, func(b *testing.B) {
-			var buf [16]byte
-			for b.Loop() {
-				sinkNetip = wrapBatch(addrs, &buf)
-			}
-			reportPerOp(b)
-		})
+	us4 := make([]uint128, 0, batch)
+	for _, ip := range ipv4 {
+		us4 = append(us4, unwrap4(ip).ip)
 	}
+	us6 := make([]uint128, 0, batch)
+	for _, ip := range ipv6 {
+		us6 = append(us6, unwrap6(ip).ip)
+	}
+
+	benchRun(b, "ip=v4", func(b *testing.B) {
+		for b.Loop() {
+			sinkNetip = wrap4Batch(us4)
+		}
+		reportPerOp(b)
+	})
+
+	benchRun(b, "ip=v6", func(b *testing.B) {
+		for b.Loop() {
+			sinkNetip = wrap6Batch(us6)
+		}
+		reportPerOp(b)
+	})
 }
 
 func BenchmarkAll(b *testing.B) {

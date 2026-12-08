@@ -40,34 +40,31 @@ func Range(p netip.Prefix) (first, last netip.Addr) {
 	bits := p.Bits()
 
 	// Check address family from the value directly while it resides in CPU registers.
-	// NOTE: ip.Is4() must be called BEFORE unwrap(ip) because taking the address
+	// NOTE: ip.Is4() must be called BEFORE unwrap4/6(ip) because taking the address
 	// of `ip` via unwrap forces the compiler to allocate a physical stack slot,
 	// inhibiting register promotion and downstream compiler optimizations.
 	// Extract internal representation of the prefix address as an addr struct
 	// only after value-based inspection is complete.
-	af := v4
-	if !ip.Is4() {
-		af = v6
-	}
-	pa := unwrap(ip)
-
-	if af == v4 {
+	if ip.Is4() {
 		// IPv4 addresses are embedded in IPv6 space with a 96-bit prefix
-		bits += 96
+		mask := mask6[bits+96]
+		first128 := unwrap4(ip).ip.and(mask)
+		return wrap4(first128), wrap4(first128.or(mask.not()))
 	}
-	mask := mask6[bits] // get the network mask as uint128
 
-	// Calculate first IP in range: ip & mask
-	buf := [16]byte{}
-
-	first128 := pa.ip.and(mask)
-	a1 := fromUint128(first128, af)
-	first = wrap(a1, &buf)
-
-	// Calculate last IP in range: first | ^mask
-	last128 := first128.or(mask.not())
-	a2 := fromUint128(last128, af)
-	last = wrap(a2, &buf)
+	mask := mask6[bits]
+	first128 := unwrap6(ip).ip.and(mask)
+	// impl is a build-tag constant ("safe" or "unsafe"), the compiler
+	// evaluates this condition at compile time and drops the dead branch.
+	// In the safe build wrap6 pays a store-forwarding stall in
+	// netip.AddrFrom16 (see wrap), Masked lets netip compute first in its
+	// own uint128 space instead. In the unsafe build wrap6 is free.
+	if impl == "safe" {
+		first = p.Masked().Addr()
+	} else {
+		first = wrap6(first128)
+	}
+	last = wrap6(first128.or(mask.not()))
 
 	return
 }
@@ -86,14 +83,33 @@ func Prefix(first, last netip.Addr) (prefix netip.Prefix, ok bool) {
 	}
 
 	// Check address family consistency, 4in6 is handled as v6.
-	if first.Is4() != last.Is4() {
+	is4 := first.Is4()
+	if is4 != last.Is4() {
 		return
 	}
 
 	// Extract internal representation of the prefix address as an addr struct
 	// only after value-based inspection is complete.
-	a := unwrap(first) // Low-level uint128 view of first address
-	b := unwrap(last)  // Low-level uint128 view of last address
+	//
+	// Family split, only in the safe build:
+	//
+	//   - safe: a single unwrap for both families exceeds the inlining
+	//     budget, unwrap4 and unwrap6 are separate functions that are
+	//     small enough to be inlined, so the address family selects one.
+	//   - unsafe: unwrap4 and unwrap6 are the same memory reinterpretation,
+	//     netip already stores IPv4 as ::ffff:a.b.c.d, so unwrap6 serves
+	//     both families and no family check is needed at all.
+	//
+	// impl is a build-tag constant ("safe" or "unsafe"), the compiler
+	// evaluates impl == "safe" at compile time: in the safe build the
+	// condition is just is4, in the unsafe build it is constant false and
+	// the if branch is removed, leaving no runtime check behind.
+	var a, b addr
+	if impl == "safe" && is4 {
+		a, b = unwrap4(first), unwrap4(last)
+	} else {
+		a, b = unwrap6(first), unwrap6(last)
+	}
 
 	// Ensure ordering: first <= last
 	if a.ip.compare(b.ip) == 1 {
@@ -106,7 +122,7 @@ func Prefix(first, last netip.Addr) (prefix netip.Prefix, ok bool) {
 		return
 	}
 
-	if first.Is4() {
+	if is4 {
 		// For IPv4 mapped in IPv6 space, adjust prefix length
 		bits -= 96
 	}
@@ -121,8 +137,8 @@ func Prefix(first, last netip.Addr) (prefix netip.Prefix, ok bool) {
 // If either IP is invalid, the order is wrong, or IP versions differ,
 // the iterator yields no results.
 //
-// This uses a recursive subdivision approach to partition
-// the range into a minimal set of CIDRs.
+// The range is partitioned into the minimal set of CIDRs, yielded in
+// ascending order.
 func All(first, last netip.Addr) iter.Seq[netip.Prefix] {
 	// invalid IP
 	if !first.IsValid() || !last.IsValid() {
@@ -130,55 +146,95 @@ func All(first, last netip.Addr) iter.Seq[netip.Prefix] {
 	}
 
 	// Check address family consistency, 4in6 is handled as v6.
-	if first.Is4() != last.Is4() {
+	is4 := first.Is4()
+	if is4 != last.Is4() {
 		return zeroIter
 	}
-	a := unwrap(first) // low-level uint128 view of first
-	b := unwrap(last)  // low-level uint128 view of last
+
+	// Family split only in the safe build, resolved at compile time,
+	// see the comment in Prefix.
+	var a, b addr
+	if impl == "safe" && is4 {
+		a, b = unwrap4(first), unwrap4(last)
+	} else {
+		a, b = unwrap6(first), unwrap6(last)
+	}
 
 	// Ensure ordering: first <= last
 	if a.ip.compare(b.ip) == 1 {
 		return zeroIter
 	}
 
-	af := v4
-	if !first.Is4() {
-		af = v6
+	af, hostBits := v4, 32
+	if !is4 {
+		af, hostBits = v6, 128
 	}
 
 	// happy path
 	return func(yield func(netip.Prefix) bool) {
-		// Start recursive subdivision and yield prefixes
-		allRec(af, a, b, yield)
+		allIter(af, hostBits, a.ip, b.ip, yield)
 	}
 }
 
-// allRec recursively yields prefixes for the IP range [a, b].
+// allIter yields the minimal set of prefixes covering [first, last] in ascending order.
 //
-// If the range [a, b] exactly matches a prefix, yields that prefix.
+// Greedy algorithm: at each step take the largest block that is aligned at first
+// and does not extend beyond last. Its number of host bits k is limited by
 //
-// Otherwise recursively splits the range into halves and processes both.
+//   - the alignment of first: trailingZeros(first)
+//   - the remaining range size n = last-first+1: bitLen(n)-1, i.e. 2^k <= n
+//   - the address family: at most 32 host bits for IPv4
 //
-// All bit arithmetic and masking is done in uint128 space.
-func allRec(af addrFamily, a, b addr, yield func(netip.Prefix) bool) bool {
-	// Check if [a, b] is exactly a prefix range
-	lcp, ok := a.ip.prefixOK(b.ip)
-	if ok {
-		// Found exact CIDR match - yield it and stop recursion
-		if af == v4 {
-			lcp -= 96 // Adjust for IPv4-in-IPv6 embedding
+// A block of 2^k addresses must start at an address divisible by 2^k
+// (alignment) and must fit into the remaining range (size). The yielded
+// prefix has k host bits, then first advances to the address after the block.
+//
+// Example: [10.0.0.6, 10.0.0.17], only the last octet is shown:
+//
+//	step  first (binary)  align  n   size  k  prefix        block
+//	1      6 = 0000 0110  1      12  3     1  10.0.0.6/31   .6  - .7
+//	2      8 = 0000 1000  3      10  3     3  10.0.0.8/29   .8  - .15
+//	3     16 = 0001 0000  4       2  1     1  10.0.0.16/31  .16 - .17 == last, done
+//
+// In step 1 the alignment limits the block (12 addresses left, but .6 is only
+// divisible by 2), in step 3 the remaining size limits it (.16 is divisible by
+// 16, but only 2 addresses are left). Typically the blocks grow at the start
+// of a range, as the alignment improves, and shrink towards its end.
+//
+// Special cases:
+//   - IPv4 in the safe build is stored without the ::ffff: bits, so
+//     trailingZeros(0.0.0.0) is 128; the hostBits cap keeps k at 32.
+//   - n == 0 only for [::, ffff:...:ffff], last-first+1 overflows 128 bits;
+//     then first == 0, the alignment alone yields k == 128, result ::/0.
+//
+// All bit arithmetic is done in uint128 space.
+func allIter(af addrFamily, hostBits int, first, last uint128, yield func(netip.Prefix) bool) {
+	for {
+		k := min(first.trailingZeros(), hostBits)
+
+		// n == 0 only if the range wraps the full 128-bit space (::/0),
+		// then k is already limited by the alignment of first == 0.
+		if n := last.sub(first).addOne(); n != (uint128{}) {
+			k = min(k, n.bitLen()-1)
 		}
-		return yield(netip.PrefixFrom(wrap(a, &[16]byte{}), lcp))
+
+		var ip netip.Addr
+		if af == v4 {
+			ip = wrap4(first)
+		} else {
+			ip = wrap6(first)
+		}
+		if !yield(netip.PrefixFrom(ip, hostBits-k)) {
+			return
+		}
+
+		// end of the yielded block: first with all k host bits set
+		end := first.or(mask6[128-k].not())
+		if end == last {
+			return
+		}
+		first = end.addOne()
 	}
-
-	// Range doesn't match a single CIDR - split it in half
-	// lcp < 128 since prefixOK returned ok=false (a != b), ensuring lcp+1 <= 128 for mask6 indexing
-	mask := mask6[lcp+1]                              // Mask for one bit longer prefix
-	leftUpper := fromUint128(a.ip.or(mask.not()), af) // Left half upper bound
-	rightLower := fromUint128(b.ip.and(mask), af)     // Right half lower bound
-
-	// Recursively process both halves
-	return allRec(af, a, leftUpper, yield) && allRec(af, rightLower, b, yield)
 }
 
 // CommonPrefix returns the smallest common supernet (longest common prefix)
@@ -205,8 +261,14 @@ func CommonPrefix(pfx1, pfx2 netip.Prefix) (pfx netip.Prefix) {
 		return
 	}
 
-	addr1 := unwrap(ip1)
-	addr2 := unwrap(ip2)
+	// Family split only in the safe build, resolved at compile time,
+	// see the comment in Prefix.
+	var addr1, addr2 addr
+	if impl == "safe" && ip1Is4 {
+		addr1, addr2 = unwrap4(ip1), unwrap4(ip2)
+	} else {
+		addr1, addr2 = unwrap6(ip1), unwrap6(ip2)
+	}
 
 	// count matching bits in the full 128-bit space
 	lcp := addr1.ip.commonPrefixLen(addr2.ip)

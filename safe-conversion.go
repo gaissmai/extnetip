@@ -16,6 +16,9 @@ import (
 	"net/netip"
 )
 
+// impl names the conversion implementation, e.g. for benchmark names.
+const impl = "safe"
+
 // addr holds the IP address as uint128 data and an address family flag.
 //
 // This struct is used for arithmetic or comparison operations
@@ -41,21 +44,26 @@ func fromUint128(ip uint128, af addrFamily) addr {
 //
 // Precondition: ip must be a valid address (ip.IsValid() must be true).
 // Passing an invalid netip.Addr will trigger a panic.
-func unwrap(ip netip.Addr) (a addr) {
-	// AsSlice() returns nil if ip is not valid.
-	octets := ip.AsSlice()
-
-	if len(octets) == 4 {
-		a.af = v4
-		a.ip.lo = uint64(binary.BigEndian.Uint32(octets))
-		return a
+func unwrap(ip netip.Addr) addr {
+	if ip.Is4() {
+		return unwrap4(ip)
 	}
+	return unwrap6(ip)
+}
 
-	a.af = v6
-	a.ip.hi = binary.BigEndian.Uint64(octets[:8])
-	a.ip.lo = binary.BigEndian.Uint64(octets[8:])
+// unwrap4 returns the internal representation of the IPv4 address ip.
+//
+// unwrap4 and unwrap6 are split by address family to stay below
+// the inlining budget, the callers know the address family anyway.
+func unwrap4(ip netip.Addr) addr {
+	o := ip.AsSlice()
+	return addr{uint128{0, uint64(binary.BigEndian.Uint32(o))}, v4}
+}
 
-	return a
+// unwrap6 returns the internal representation of the IPv6 address ip.
+func unwrap6(ip netip.Addr) addr {
+	o := ip.AsSlice()
+	return addr{uint128{binary.BigEndian.Uint64(o[:8]), binary.BigEndian.Uint64(o[8:])}, v6}
 }
 
 // wrap constructs a valid netip.Addr from an internal addr representation
@@ -63,12 +71,30 @@ func unwrap(ip netip.Addr) (a addr) {
 //
 // Precondition: addr must represent a valid IP address. If addr is zero-valued,
 // wrap returns netip.IPv6Unspecified() ("::").
-func wrap(a addr, buf *[16]byte) (ip netip.Addr) {
-	binary.BigEndian.PutUint64(buf[8:], a.ip.lo)
+//
+// NOTE: for IPv6 the compiler stores the two halves with two 8-byte writes and
+// netip.AddrFrom16 immediately reloads the array with one 16-byte read. This
+// defeats store-to-load forwarding and stalls the CPU for some cycles; on
+// recent CPUs this dominates the cost of wrap for IPv6. Avoid wrap in hot
+// paths if netip can compute the value itself, see Range.
+func wrap(a addr, _ *[16]byte) netip.Addr {
 	if a.af == v4 {
-		return netip.AddrFrom4([4]byte(buf[12:]))
+		return wrap4(a.ip)
 	}
+	return wrap6(a.ip)
+}
 
-	binary.BigEndian.PutUint64(buf[:8], a.ip.hi)
-	return netip.AddrFrom16(*buf)
+// wrap4 returns the IPv4 address for u, see unwrap4.
+func wrap4(u uint128) netip.Addr {
+	var b [4]byte
+	binary.BigEndian.PutUint32(b[:], uint32(u.lo))
+	return netip.AddrFrom4(b)
+}
+
+// wrap6 returns the IPv6 address for u, see unwrap4 and the NOTE at wrap.
+func wrap6(u uint128) netip.Addr {
+	var b [16]byte
+	binary.BigEndian.PutUint64(b[:8], u.hi)
+	binary.BigEndian.PutUint64(b[8:], u.lo)
+	return netip.AddrFrom16(b)
 }

@@ -40,38 +40,27 @@ func Range(p netip.Prefix) (first, last netip.Addr) {
 	bits := p.Bits()
 
 	// Check address family from the value directly while it resides in CPU registers.
-	// NOTE: ip.Is4() must be called BEFORE unwrap(ip) because taking the address
+	// NOTE: ip.Is4() must be called BEFORE unwrap4/6(ip) because taking the address
 	// of `ip` via unwrap forces the compiler to allocate a physical stack slot,
 	// inhibiting register promotion and downstream compiler optimizations.
 	// Extract internal representation of the prefix address as an addr struct
 	// only after value-based inspection is complete.
-	af := v4
-	if !ip.Is4() {
-		af = v6
-	}
-	pa := unwrap(ip)
-
-	if af == v4 {
+	if ip.Is4() {
 		// IPv4 addresses are embedded in IPv6 space with a 96-bit prefix
-		bits += 96
+		mask := mask6[bits+96]
+		first128 := unwrap4(ip).ip.and(mask)
+		return wrap4(first128), wrap4(first128.or(mask.not()))
 	}
-	mask := mask6[bits] // get the network mask as uint128
 
-	// Calculate first IP in range: ip & mask
-	buf := [16]byte{}
-
-	first128 := pa.ip.and(mask)
-	if impl == "safe" && af == v6 {
-		// avoid the costly AddrFrom16 roundtrip in safe mode, see wrap
+	mask := mask6[bits]
+	first128 := unwrap6(ip).ip.and(mask)
+	if impl == "safe" {
+		// avoid the costly AddrFrom16 roundtrip in safe mode, see wrap6
 		first = p.Masked().Addr()
 	} else {
-		first = wrap(fromUint128(first128, af), &buf)
+		first = wrap6(first128)
 	}
-
-	// Calculate last IP in range: first | ^mask
-	last128 := first128.or(mask.not())
-	a2 := fromUint128(last128, af)
-	last = wrap(a2, &buf)
+	last = wrap6(first128.or(mask.not()))
 
 	return
 }
@@ -90,14 +79,19 @@ func Prefix(first, last netip.Addr) (prefix netip.Prefix, ok bool) {
 	}
 
 	// Check address family consistency, 4in6 is handled as v6.
-	if first.Is4() != last.Is4() {
+	is4 := first.Is4()
+	if is4 != last.Is4() {
 		return
 	}
 
 	// Extract internal representation of the prefix address as an addr struct
 	// only after value-based inspection is complete.
-	a := unwrap(first) // Low-level uint128 view of first address
-	b := unwrap(last)  // Low-level uint128 view of last address
+	var a, b addr
+	if impl == "safe" && is4 {
+		a, b = unwrap4(first), unwrap4(last)
+	} else {
+		a, b = unwrap6(first), unwrap6(last) // unsafe: unwrap6 handles both families
+	}
 
 	// Ensure ordering: first <= last
 	if a.ip.compare(b.ip) == 1 {
@@ -110,7 +104,7 @@ func Prefix(first, last netip.Addr) (prefix netip.Prefix, ok bool) {
 		return
 	}
 
-	if first.Is4() {
+	if is4 {
 		// For IPv4 mapped in IPv6 space, adjust prefix length
 		bits -= 96
 	}
@@ -134,11 +128,17 @@ func All(first, last netip.Addr) iter.Seq[netip.Prefix] {
 	}
 
 	// Check address family consistency, 4in6 is handled as v6.
-	if first.Is4() != last.Is4() {
+	is4 := first.Is4()
+	if is4 != last.Is4() {
 		return zeroIter
 	}
-	a := unwrap(first) // low-level uint128 view of first
-	b := unwrap(last)  // low-level uint128 view of last
+
+	var a, b addr
+	if impl == "safe" && is4 {
+		a, b = unwrap4(first), unwrap4(last)
+	} else {
+		a, b = unwrap6(first), unwrap6(last) // unsafe: unwrap6 handles both families
+	}
 
 	// Ensure ordering: first <= last
 	if a.ip.compare(b.ip) == 1 {
@@ -146,7 +146,7 @@ func All(first, last netip.Addr) iter.Seq[netip.Prefix] {
 	}
 
 	af, hostBits := v4, 32
-	if !first.Is4() {
+	if !is4 {
 		af, hostBits = v6, 128
 	}
 
@@ -198,7 +198,13 @@ func allIter(af addrFamily, hostBits int, first, last uint128, yield func(netip.
 			k = min(k, n.bitLen()-1)
 		}
 
-		if !yield(netip.PrefixFrom(wrap(fromUint128(first, af), &[16]byte{}), hostBits-k)) {
+		var ip netip.Addr
+		if af == v4 {
+			ip = wrap4(first)
+		} else {
+			ip = wrap6(first)
+		}
+		if !yield(netip.PrefixFrom(ip, hostBits-k)) {
 			return
 		}
 
@@ -235,8 +241,12 @@ func CommonPrefix(pfx1, pfx2 netip.Prefix) (pfx netip.Prefix) {
 		return
 	}
 
-	addr1 := unwrap(ip1)
-	addr2 := unwrap(ip2)
+	var addr1, addr2 addr
+	if impl == "safe" && ip1Is4 {
+		addr1, addr2 = unwrap4(ip1), unwrap4(ip2)
+	} else {
+		addr1, addr2 = unwrap6(ip1), unwrap6(ip2) // unsafe: unwrap6 handles both families
+	}
 
 	// count matching bits in the full 128-bit space
 	lcp := addr1.ip.commonPrefixLen(addr2.ip)

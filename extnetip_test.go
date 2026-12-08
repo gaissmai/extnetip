@@ -563,6 +563,123 @@ func TestModify(t *testing.T) {
 	}
 }
 
+// allRecRef is the former recursive implementation of All, kept as
+// independent reference for the iterative algorithm.
+func allRecRef(af addrFamily, a, b addr, yield func(netip.Prefix) bool) bool {
+	lcp, ok := a.ip.prefixOK(b.ip)
+	if ok {
+		if af == v4 {
+			lcp -= 96
+		}
+		return yield(netip.PrefixFrom(wrap(a, &[16]byte{}), lcp))
+	}
+	mask := mask6[lcp+1]
+	leftUpper := fromUint128(a.ip.or(mask.not()), af)
+	rightLower := fromUint128(b.ip.and(mask), af)
+	return allRecRef(af, a, leftUpper, yield) && allRecRef(af, rightLower, b, yield)
+}
+
+func allRef(first, last netip.Addr) []netip.Prefix {
+	af := v4
+	if !first.Is4() {
+		af = v6
+	}
+	var got []netip.Prefix
+	allRecRef(af, unwrap(first), unwrap(last), func(p netip.Prefix) bool {
+		got = append(got, p)
+		return true
+	})
+	return got
+}
+
+func TestAll_Reference(t *testing.T) {
+	t.Parallel()
+	check := func(first, last netip.Addr) {
+		t.Helper()
+		if last.Less(first) {
+			first, last = last, first
+		}
+		want := allRef(first, last)
+		got := slices.Collect(All(first, last))
+		if !slices.Equal(got, want) {
+			t.Fatalf("All(%s, %s):\ngot  %v\nwant %v", first, last, got, want)
+		}
+	}
+
+	// boundaries of the address spaces
+	check(mpa("0.0.0.0"), mpa("0.0.0.0"))
+	check(mpa("255.255.255.255"), mpa("255.255.255.255"))
+	check(mpa("0.0.0.0"), mpa("255.255.255.254"))
+	check(mpa("0.0.0.1"), mpa("255.255.255.255"))
+	check(mpa("::"), mpa("::"))
+	check(mpa("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"), mpa("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"))
+	check(mpa("::"), mpa("ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe"))
+	check(mpa("::1"), mpa("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"))
+	check(mpa("::ffff:ffff:ffff:ffff"), mpa("0:0:0:1::")) // carry across the 64-bit border
+	check(mpa("::ffff:0.0.0.1"), mpa("::ffff:255.255.255.254"))
+
+	// random ranges, close and far apart
+	for i := range n {
+		check(ipv4[i], ipv4[(i+1)&mask])
+		check(ipv6[i], ipv6[(i+1)&mask])
+		check(ipv4[i], ipv4[i].Next().Next().Next())
+		check(ipv6[i], ipv6[i].Next().Next().Next())
+	}
+}
+
+func TestAll_EarlyBreak(t *testing.T) {
+	t.Parallel()
+	first, last := mpa("::1"), mpa("ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe")
+	want := allRef(first, last)
+
+	for stop := range want {
+		var got []netip.Prefix
+		for pfx := range All(first, last) {
+			if len(got) == stop {
+				break
+			}
+			got = append(got, pfx)
+		}
+		if !slices.Equal(got, want[:stop]) {
+			t.Fatalf("break after %d: got %v, want %v", stop, got, want[:stop])
+		}
+	}
+}
+
+func TestUint128Arith(t *testing.T) {
+	t.Parallel()
+	max128 := uint128{^uint64(0), ^uint64(0)}
+
+	if got := (uint128{0, ^uint64(0)}).addOne(); got != (uint128{1, 0}) {
+		t.Errorf("addOne carry: got %v", got)
+	}
+	if got := max128.addOne(); got != (uint128{}) {
+		t.Errorf("addOne overflow: got %v", got)
+	}
+	if got := (uint128{1, 0}).sub(uint128{0, 1}); got != (uint128{0, ^uint64(0)}) {
+		t.Errorf("sub borrow: got %v", got)
+	}
+	if got := (uint128{}).sub(uint128{0, 1}); got != max128 {
+		t.Errorf("sub underflow: got %v", got)
+	}
+
+	for i := range 128 {
+		one := mask6[128-i].not().addOne() // 1<<i
+		if got := one.trailingZeros(); got != i {
+			t.Errorf("trailingZeros(1<<%d): got %d", i, got)
+		}
+		if got := one.bitLen(); got != i+1 {
+			t.Errorf("bitLen(1<<%d): got %d", i, got)
+		}
+	}
+	if got := (uint128{}).trailingZeros(); got != 128 {
+		t.Errorf("trailingZeros(0): got %d", got)
+	}
+	if got := (uint128{}).bitLen(); got != 0 {
+		t.Errorf("bitLen(0): got %d", got)
+	}
+}
+
 //
 // ########### BenchMarks ###########
 //
@@ -691,4 +808,21 @@ func BenchmarkWrap(b *testing.B) {
 		b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*batch), "ns/op")
 	})
 
+}
+
+func BenchmarkAll(b *testing.B) {
+	for _, tt := range []struct{ name, first, last string }{
+		{"v4/typical", "10.1.0.0", "10.1.13.233"},
+		{"v4/worst", "0.0.0.1", "255.255.255.254"},
+		{"v6/typical", "2001:db8::1", "2001:db8::ffff:fff0"},
+		{"v6/worst", "::1", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe"},
+	} {
+		first, last := mpa(tt.first), mpa(tt.last)
+		b.Run(tt.name, func(b *testing.B) {
+			for b.Loop() {
+				for range All(first, last) {
+				}
+			}
+		})
+	}
 }

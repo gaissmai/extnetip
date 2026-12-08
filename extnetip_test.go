@@ -684,6 +684,15 @@ func TestUint128Arith(t *testing.T) {
 // ########### BenchMarks ###########
 //
 
+// batch is the number of operations per b.Loop iteration in the
+// micro benchmarks, this amortizes the overhead of the benchmark loop.
+const batch = 100
+
+// reportPerOp reports ns/op per single operation instead of per batch.
+func reportPerOp(b *testing.B) {
+	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*batch), "ns/op")
+}
+
 // benchRun runs f as sub-benchmark name with the implementation as
 // the last level, e.g.
 //
@@ -699,129 +708,136 @@ func benchRun(b *testing.B, name string, f func(b *testing.B)) {
 }
 
 func BenchmarkRange(b *testing.B) {
-	const batch = 100
-
 	benchRun(b, "ip=v4", func(b *testing.B) {
 		for b.Loop() {
 			for i := range batch {
-				Range(ipv4Pfxs[i&mask])
+				Range(ipv4Pfxs[i])
 			}
 		}
-		b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*batch), "ns/op")
+		reportPerOp(b)
 	})
 
 	benchRun(b, "ip=v6", func(b *testing.B) {
 		for b.Loop() {
 			for i := range batch {
-				Range(ipv6Pfxs[i&mask])
+				Range(ipv6Pfxs[i])
 			}
 		}
-		b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*batch), "ns/op")
+		reportPerOp(b)
 	})
 }
 
 func BenchmarkPrefix(b *testing.B) {
-	benchRun(b, "ip=v4", func(b *testing.B) {
-		firsts := make([]netip.Addr, 0, len(ipv4Pfxs))
-		lasts := make([]netip.Addr, 0, len(ipv4Pfxs))
-
-		for _, pfx := range ipv4Pfxs {
+	for _, tt := range []struct {
+		name string
+		pfxs []netip.Prefix
+	}{
+		{"ip=v4", ipv4Pfxs},
+		{"ip=v6", ipv6Pfxs},
+	} {
+		firsts := make([]netip.Addr, 0, batch)
+		lasts := make([]netip.Addr, 0, batch)
+		for _, pfx := range tt.pfxs[:batch] {
 			first, last := Range(pfx)
 			firsts = append(firsts, first)
 			lasts = append(lasts, last)
 		}
 
-		for i := 0; b.Loop(); i++ {
-			Prefix(firsts[i&mask], lasts[i&mask])
-		}
-	})
-
-	benchRun(b, "ip=v6", func(b *testing.B) {
-		firsts := make([]netip.Addr, 0, len(ipv6Pfxs))
-		lasts := make([]netip.Addr, 0, len(ipv6Pfxs))
-
-		for _, pfx := range ipv6Pfxs {
-			first, last := Range(pfx)
-			firsts = append(firsts, first)
-			lasts = append(lasts, last)
-		}
-
-		for i := 0; b.Loop(); i++ {
-			Prefix(firsts[i&mask], lasts[i&mask])
-		}
-	})
+		benchRun(b, tt.name, func(b *testing.B) {
+			for b.Loop() {
+				for i := range batch {
+					Prefix(firsts[i], lasts[i])
+				}
+			}
+			reportPerOp(b)
+		})
+	}
 }
 
 func BenchmarkCommonPrefix(b *testing.B) {
-	benchRun(b, "ip=v4", func(b *testing.B) {
-		for i := 1; b.Loop(); i++ {
-			CommonPrefix(ipv4Pfxs[i&mask], ipv4Pfxs[(i-1)&mask])
-		}
-	})
-
-	benchRun(b, "ip=v6", func(b *testing.B) {
-		for i := 1; b.Loop(); i++ {
-			CommonPrefix(ipv6Pfxs[i&mask], ipv6Pfxs[(i-1)&mask])
-		}
-	})
+	for _, tt := range []struct {
+		name string
+		pfxs []netip.Prefix
+	}{
+		{"ip=v4", ipv4Pfxs},
+		{"ip=v6", ipv6Pfxs},
+	} {
+		benchRun(b, tt.name, func(b *testing.B) {
+			for b.Loop() {
+				for i := range batch {
+					CommonPrefix(tt.pfxs[i], tt.pfxs[i+1])
+				}
+			}
+			reportPerOp(b)
+		})
+	}
 }
 
+// unwrapBatch runs unwrap batch times. It is not inlined itself, but
+// unwrap is inlined into it, as in the library code. The result of the
+// last call is returned to keep all calls alive.
+//
+//go:noinline
+func unwrapBatch(ips []netip.Addr) (a addr) {
+	for _, ip := range ips[:batch] {
+		a = unwrap(ip)
+	}
+	return a
+}
+
+// wrapBatch runs wrap batch times, see unwrapBatch.
+//
+//go:noinline
+func wrapBatch(addrs []addr, buf *[16]byte) (ip netip.Addr) {
+	for _, a := range addrs[:batch] {
+		ip = wrap(a, buf)
+	}
+	return ip
+}
+
+var (
+	sinkAddr  addr
+	sinkNetip netip.Addr
+)
+
 func BenchmarkUnwrap(b *testing.B) {
-	const batch = 100
-
-	benchRun(b, "ip=v4", func(b *testing.B) {
-		for b.Loop() {
-			for i := range batch {
-				unwrap(ipv4[i&mask])
+	for _, tt := range []struct {
+		name string
+		ips  []netip.Addr
+	}{
+		{"ip=v4", ipv4},
+		{"ip=v6", ipv6},
+	} {
+		benchRun(b, tt.name, func(b *testing.B) {
+			for b.Loop() {
+				sinkAddr = unwrapBatch(tt.ips)
 			}
-		}
-		b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*batch), "ns/op")
-	})
-
-	benchRun(b, "ip=v6", func(b *testing.B) {
-		for b.Loop() {
-			for i := range batch {
-				unwrap(ipv6[i&mask])
-			}
-		}
-		b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*batch), "ns/op")
-	})
-
+			reportPerOp(b)
+		})
+	}
 }
 
 func BenchmarkWrap(b *testing.B) {
-	const batch = 100
-
-	benchRun(b, "ip=v4", func(b *testing.B) {
-		addrs := make([]addr, 0, len(ipv4))
-		for _, ip := range ipv4 {
+	for _, tt := range []struct {
+		name string
+		ips  []netip.Addr
+	}{
+		{"ip=v4", ipv4},
+		{"ip=v6", ipv6},
+	} {
+		addrs := make([]addr, 0, batch)
+		for _, ip := range tt.ips[:batch] {
 			addrs = append(addrs, unwrap(ip))
 		}
 
-		buf := [16]byte{}
-		for b.Loop() {
-			for i := range batch {
-				wrap(addrs[i&mask], &buf)
+		benchRun(b, tt.name, func(b *testing.B) {
+			var buf [16]byte
+			for b.Loop() {
+				sinkNetip = wrapBatch(addrs, &buf)
 			}
-		}
-		b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*batch), "ns/op")
-	})
-
-	benchRun(b, "ip=v6", func(b *testing.B) {
-		addrs := make([]addr, 0, len(ipv6))
-		for _, ip := range ipv6 {
-			addrs = append(addrs, unwrap(ip))
-		}
-
-		buf := [16]byte{}
-		for b.Loop() {
-			for i := range batch {
-				wrap(addrs[i&mask], &buf)
-			}
-		}
-		b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*batch), "ns/op")
-	})
-
+			reportPerOp(b)
+		})
+	}
 }
 
 func BenchmarkAll(b *testing.B) {

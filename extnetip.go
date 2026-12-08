@@ -54,8 +54,12 @@ func Range(p netip.Prefix) (first, last netip.Addr) {
 
 	mask := mask6[bits]
 	first128 := unwrap6(ip).ip.and(mask)
+	// impl is a build-tag constant ("safe" or "unsafe"), the compiler
+	// evaluates this condition at compile time and drops the dead branch.
+	// In the safe build wrap6 pays a store-forwarding stall in
+	// netip.AddrFrom16 (see wrap), Masked lets netip compute first in its
+	// own uint128 space instead. In the unsafe build wrap6 is free.
 	if impl == "safe" {
-		// avoid the costly AddrFrom16 roundtrip in safe mode, see wrap6
 		first = p.Masked().Addr()
 	} else {
 		first = wrap6(first128)
@@ -86,11 +90,25 @@ func Prefix(first, last netip.Addr) (prefix netip.Prefix, ok bool) {
 
 	// Extract internal representation of the prefix address as an addr struct
 	// only after value-based inspection is complete.
+	//
+	// Family split, only in the safe build:
+	//
+	//   - safe: a single unwrap for both families exceeds the inlining
+	//     budget, unwrap4 and unwrap6 are separate functions that are
+	//     small enough to be inlined, so the address family selects one.
+	//   - unsafe: unwrap4 and unwrap6 are the same memory reinterpretation,
+	//     netip already stores IPv4 as ::ffff:a.b.c.d, so unwrap6 serves
+	//     both families and no family check is needed at all.
+	//
+	// impl is a build-tag constant ("safe" or "unsafe"), the compiler
+	// evaluates impl == "safe" at compile time: in the safe build the
+	// condition is just is4, in the unsafe build it is constant false and
+	// the if branch is removed, leaving no runtime check behind.
 	var a, b addr
 	if impl == "safe" && is4 {
 		a, b = unwrap4(first), unwrap4(last)
 	} else {
-		a, b = unwrap6(first), unwrap6(last) // unsafe: unwrap6 handles both families
+		a, b = unwrap6(first), unwrap6(last)
 	}
 
 	// Ensure ordering: first <= last
@@ -133,11 +151,13 @@ func All(first, last netip.Addr) iter.Seq[netip.Prefix] {
 		return zeroIter
 	}
 
+	// Family split only in the safe build, resolved at compile time,
+	// see the comment in Prefix.
 	var a, b addr
 	if impl == "safe" && is4 {
 		a, b = unwrap4(first), unwrap4(last)
 	} else {
-		a, b = unwrap6(first), unwrap6(last) // unsafe: unwrap6 handles both families
+		a, b = unwrap6(first), unwrap6(last)
 	}
 
 	// Ensure ordering: first <= last
@@ -241,11 +261,13 @@ func CommonPrefix(pfx1, pfx2 netip.Prefix) (pfx netip.Prefix) {
 		return
 	}
 
+	// Family split only in the safe build, resolved at compile time,
+	// see the comment in Prefix.
 	var addr1, addr2 addr
 	if impl == "safe" && ip1Is4 {
 		addr1, addr2 = unwrap4(ip1), unwrap4(ip2)
 	} else {
-		addr1, addr2 = unwrap6(ip1), unwrap6(ip2) // unsafe: unwrap6 handles both families
+		addr1, addr2 = unwrap6(ip1), unwrap6(ip2)
 	}
 
 	// count matching bits in the full 128-bit space

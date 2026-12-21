@@ -198,6 +198,22 @@ func TestRange(t *testing.T) {
 			mpa("fe80::"),
 			mpa("febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff"),
 		},
+		// host bits are ignored
+		{
+			mpp("10.1.2.3/8"),
+			mpa("10.0.0.0"),
+			mpa("10.255.255.255"),
+		},
+		{
+			mpp("2001:db8::7/32"),
+			mpa("2001:db8::"),
+			mpa("2001:db8:ffff:ffff:ffff:ffff:ffff:ffff"),
+		},
+		{
+			mpp("::ffff:1.2.3.4/112"),
+			mpa("::ffff:1.2.0.0"),
+			mpa("::ffff:1.2.255.255"),
+		},
 	}
 
 	for n, tt := range tests {

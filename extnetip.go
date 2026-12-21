@@ -30,6 +30,9 @@ const (
 // Range returns the inclusive IP address range [first, last]
 // covered by the given prefix p.
 //
+// Host bits of p are ignored, as by [netip.Prefix.Masked]: Range of
+// 10.1.2.3/8 is [10.0.0.0, 10.255.255.255].
+//
 // If p is invalid, Range returns zero values.
 func Range(p netip.Prefix) (first, last netip.Addr) {
 	if !p.IsValid() {
